@@ -17,11 +17,12 @@ name: Cijfers verversen
 # meteen de historie, want bol bewaart bestellingen maar drie maanden.
 #
 # GitHub voert geplande workflows onder drukte later uit dan gevraagd, en slaat
-# ze op een gratis publieke repo vaak helemaal over: met "elk uur" kwamen er in
-# de praktijk maar drie tot vijf rondes per dag door. Daarom vragen we elk
-# kwartier (meer pogingen = meer rondes die doorkomen), en kan een externe
-# cron-dienst de workflow via de API starten - die runs slaat GitHub niet over.
-# Zie "Sneller verversen" in LEESMIJ.md.
+# ze op een gratis publieke repo vaak helemaal over: ook met "elk kwartier"
+# kwamen er in de praktijk maar één tot drie rondes per dag door. Daarom start
+# elke ronde aan het eind zelf de volgende (job "volgende"): ze wacht tot het
+# kwartier om is en start de workflow opnieuw met workflow_dispatch. Die runs
+# slaat GitHub niet over. Het schema hieronder blijft als vangnet: valt de
+# ketting ooit weg, dan pakt de eerstvolgende geplande run hem weer op.
 
 on:
   schedule:
@@ -41,6 +42,7 @@ permissions:
   contents: read
   pages: write
   id-token: write
+  actions: write   # om de volgende ronde te starten
 
 # Twee runs tegelijk zouden elkaars gegevens overschrijven.
 concurrency:
@@ -130,3 +132,32 @@ jobs:
           path: _site
       - id: publiceren
         uses: actions/deploy-pages@v4
+
+  # De volgende ronde starten. Draait ook als het verversen mislukte, anders
+  # breekt één foutje de ketting. Staat er al een run klaar (bv. een geplande),
+  # dan starten we er geen tweede: dan neemt die de ketting over.
+  volgende:
+    needs: ververs
+    if: always() && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Wachten tot het kwartier om is
+        run: |
+          start=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .run_started_at)
+          rest=$(( 15*60 - ( $(date +%s) - $(date -d "$start" +%s) ) ))
+          echo "Ronde begon om $start, nog $rest seconden wachten."
+          [ "$rest" -gt 0 ] && sleep "$rest" || true
+
+      - name: Volgende ronde starten
+        run: |
+          wachtend=$(gh run list -R "$GITHUB_REPOSITORY" -w ververs.yml -L 20 --json status \
+            --jq '[.[] | select(.status=="queued" or .status=="pending" or .status=="waiting" or .status=="requested")] | length')
+          if [ "$wachtend" -gt 0 ]; then
+            echo "Er staat al een ronde klaar; die neemt het over."
+          else
+            gh workflow run ververs.yml -R "$GITHUB_REPOSITORY" --ref main
+            echo "Volgende ronde gestart."
+          fi
